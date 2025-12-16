@@ -157,6 +157,70 @@ export async function getActiveGames(): Promise<
 }
 
 /**
+ * Get games that were recently closed and may need settlement prices
+ * Returns games that are closed but might not have final 0/1 settlement prices recorded
+ */
+export async function getRecentlyClosedGames(): Promise<
+  Array<{
+    id: string;
+    title: string;
+    markets: Array<{
+      conditionId: string;
+      marketSlug: string;
+      outcomes: Array<{
+        title: string;
+        tokenID: string;
+      }>;
+    }>;
+  }>
+> {
+  // Get games closed in the last 24 hours that might need settlement prices
+  const result = await query<{
+    id: string;
+    title: string;
+    markets: any;
+  }>(
+    `SELECT g.id, g.title, g.markets
+     FROM games g
+     WHERE g.closed = true
+       AND g.end_date >= NOW() - INTERVAL '24 hours'
+       AND EXISTS (
+         -- Only include games that have some price data but no settlement prices
+         SELECT 1 FROM market_prices mp
+         WHERE mp.condition_id = ANY(
+           SELECT m->>'conditionId'
+           FROM jsonb_array_elements(g.markets) AS m
+           WHERE m->>'sportsMarketType' = 'moneyline'
+         )
+       )
+     ORDER BY g.end_date DESC`
+  );
+
+  return result.rows.map((row: any) => ({
+    id: row.id,
+    title: row.title,
+    markets: (row.markets || []).filter((market: any) => {
+      return market.sportsMarketType === 'moneyline';
+    }),
+  }));
+}
+
+/**
+ * Check if settlement prices (0 or 1) already exist for a market
+ */
+export async function hasSettlementPrices(conditionId: string): Promise<boolean> {
+  const result = await query<{ count: string }>(
+    `SELECT COUNT(*) as count
+     FROM market_prices
+     WHERE condition_id = $1
+       AND (price = 0 OR price = 1)
+       AND source = 'settlement'`,
+    [conditionId]
+  );
+  return parseInt(result.rows[0]?.count || '0') > 0;
+}
+
+/**
  * Close database connection (call when script finishes)
  */
 export async function close(): Promise<void> {

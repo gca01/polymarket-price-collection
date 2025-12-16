@@ -10,9 +10,12 @@ import {
   batchInsertPrices,
   close,
   getActiveGames,
+  getRecentlyClosedGames,
+  hasSettlementPrices,
 } from './db';
 
 const CLOB_BASE_URL = "https://clob.polymarket.com";
+const GAMMA_BASE_URL = "https://gamma-api.polymarket.com";
 
 // Rate limiting: Max 90 requests per minute to stay under 100/min limit
 const RATE_LIMIT_PER_MINUTE = 90;
@@ -64,6 +67,103 @@ async function fetchTokenPrice(tokenId: string): Promise<number | null> {
 }
 
 /**
+ * Gamma API market response structure
+ */
+interface GammaMarket {
+  conditionId: string;
+  outcomePrices: string; // JSON stringified array like "[\"1\",\"0\"]" or "[\"0.65\",\"0.35\"]"
+  clobTokenIds: string;  // JSON stringified array like "[\"token1\",\"token2\"]"
+  outcomes: string;      // JSON stringified array like "[\"Yes\",\"No\"]" or "[\"Team A\",\"Team B\"]"
+  closed: boolean;
+  active: boolean;
+  acceptingOrders: boolean;
+}
+
+/**
+ * Fetch settlement prices from Gamma API for a resolved market
+ * Returns outcome prices (0 or 1 for resolved markets) mapped to token IDs
+ */
+async function fetchSettlementPrices(conditionId: string): Promise<Array<{
+  tokenId: string;
+  outcome: string;
+  price: number;
+}> | null> {
+  try {
+    // Note: Gamma API uses 'condition_ids' (plural) as the query parameter
+    const url = `${GAMMA_BASE_URL}/markets?condition_ids=${conditionId}`;
+    const response = await fetch(url);
+
+    if (!response.ok) {
+      if (response.status === 429) {
+        console.warn(`[GAMMA] Rate limited, waiting 30 seconds...`);
+        await sleep(30000);
+        return fetchSettlementPrices(conditionId); // Retry
+      }
+      console.error(
+        `[GAMMA] Failed to fetch market ${conditionId}: ${response.status}`
+      );
+      return null;
+    }
+
+    const markets = (await response.json()) as GammaMarket[];
+
+    if (!markets || markets.length === 0) {
+      console.warn(`[GAMMA] No market found for condition ${conditionId}`);
+      return null;
+    }
+
+    const market = markets[0];
+
+    // Only process if market is closed (resolved)
+    if (!market.closed) {
+      console.log(`[GAMMA] Market ${conditionId} is not closed yet`);
+      return null;
+    }
+
+    // Parse the JSON stringified arrays
+    let outcomePrices: string[];
+    let tokenIds: string[];
+    let outcomes: string[];
+
+    try {
+      outcomePrices = JSON.parse(market.outcomePrices);
+      tokenIds = JSON.parse(market.clobTokenIds);
+      outcomes = JSON.parse(market.outcomes);
+    } catch (parseError) {
+      console.error(`[GAMMA] Failed to parse market data for ${conditionId}:`, parseError);
+      return null;
+    }
+
+    // Validate arrays have same length
+    if (outcomePrices.length !== tokenIds.length || outcomePrices.length !== outcomes.length) {
+      console.error(`[GAMMA] Mismatched array lengths for ${conditionId}`);
+      return null;
+    }
+
+    // Check if we have settlement prices (0 or 1)
+    const hasSettlement = outcomePrices.some(p => {
+      const price = parseFloat(p);
+      return price === 0 || price === 1;
+    });
+
+    if (!hasSettlement) {
+      console.log(`[GAMMA] Market ${conditionId} closed but no settlement prices yet`);
+      return null;
+    }
+
+    // Return prices mapped to token IDs
+    return outcomePrices.map((priceStr, index) => ({
+      tokenId: tokenIds[index],
+      outcome: outcomes[index],
+      price: parseFloat(priceStr),
+    }));
+  } catch (error) {
+    console.error(`[GAMMA] Error fetching settlement for ${conditionId}:`, error);
+    return null;
+  }
+}
+
+/**
  * Main collection function
  */
 async function collectPrices(): Promise<void> {
@@ -78,7 +178,7 @@ async function collectPrices(): Promise<void> {
     console.log(`[INFO] Found ${games.length} active games to track`);
 
     if (games.length === 0) {
-      console.log("[INFO] No active games found. Exiting.");
+      console.log("[INFO] No active games found for live price collection.");
       return;
     }
 
@@ -175,11 +275,101 @@ async function collectPrices(): Promise<void> {
 }
 
 /**
+ * Collect settlement prices for recently closed games
+ * This ensures final 0/1 prices are recorded when markets resolve
+ */
+async function collectSettlementPrices(): Promise<void> {
+  console.log(`\n${"=".repeat(60)}`);
+  console.log(`[${new Date().toISOString()}] Checking for settlement prices`);
+  console.log(`${"=".repeat(60)}\n`);
+
+  try {
+    // Get recently closed games that might need settlement prices
+    const closedGames = await getRecentlyClosedGames();
+    console.log(`[INFO] Found ${closedGames.length} recently closed games to check`);
+
+    if (closedGames.length === 0) {
+      console.log("[INFO] No recently closed games need settlement prices.");
+      return;
+    }
+
+    const settlementRecords: Array<{
+      conditionId: string;
+      tokenId: string;
+      outcome: string;
+      price: number;
+      timestamp: Date;
+      source: string;
+    }> = [];
+
+    const timestamp = new Date();
+    let marketsChecked = 0;
+    let settlementsFound = 0;
+
+    for (const game of closedGames) {
+      console.log(`\n[CLOSED GAME] ${game.title} (${game.id})`);
+
+      for (const market of game.markets) {
+        // Check if we already have settlement prices for this market
+        const alreadySettled = await hasSettlementPrices(market.conditionId);
+        if (alreadySettled) {
+          console.log(`  [SKIP] Market ${market.conditionId} already has settlement prices`);
+          continue;
+        }
+
+        marketsChecked++;
+
+        // Fetch settlement prices from Gamma API
+        const settlements = await fetchSettlementPrices(market.conditionId);
+
+        if (settlements) {
+          for (const settlement of settlements) {
+            settlementRecords.push({
+              conditionId: market.conditionId,
+              tokenId: settlement.tokenId,
+              outcome: settlement.outcome,
+              price: settlement.price,
+              timestamp,
+              source: "settlement",
+            });
+            console.log(`  [SETTLEMENT] ${settlement.outcome}: ${settlement.price}`);
+          }
+          settlementsFound++;
+        }
+
+        // Rate limiting delay
+        await sleep(DELAY_BETWEEN_REQUESTS);
+      }
+    }
+
+    // Batch insert settlement prices
+    if (settlementRecords.length > 0) {
+      console.log(`\n[DB] Inserting ${settlementRecords.length} settlement prices...`);
+      await batchInsertPrices(settlementRecords);
+      console.log(`[DB] Successfully stored ${settlementRecords.length} settlement prices`);
+    }
+
+    console.log(`\n[SETTLEMENT SUMMARY]`);
+    console.log(`Closed games checked: ${closedGames.length}`);
+    console.log(`Markets checked: ${marketsChecked}`);
+    console.log(`Settlements found: ${settlementsFound}`);
+    console.log(`Settlement prices stored: ${settlementRecords.length}`);
+  } catch (error) {
+    console.error("\n[ERROR] Settlement collection failed:", error);
+    // Don't throw - settlement collection is secondary to live price collection
+  }
+}
+
+/**
  * Main entry point
  */
 async function main(): Promise<void> {
   try {
+    // Collect live prices for active games
     await collectPrices();
+
+    // Also check for settlement prices on recently closed games
+    await collectSettlementPrices();
   } catch (error) {
     console.error("[FATAL] Unhandled error:", error);
     process.exit(1);
